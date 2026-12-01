@@ -1,0 +1,4 @@
+{
+  "_comment": "OPTIONAL. Maps a course stem (e.g. 'CPSC-350') or full course_id to historically common timeslot ids or 'DAYS|HH:MM' signatures. Advisory only: adds a small score bonus, never overrides a hard constraint. Leave course_patterns empty to ignore history.",
+  "course_patterns": {}
+}

@@ -1,0 +1,22 @@
+case,operation,tags,passed,hard_violations
+G1 basic feasible,generate_schedule,,True,0
+G2 capacity + feature,generate_schedule,capfeat,True,0
+G3 instructor + pair conflicts,generate_schedule,conflict,True,0
+G4 impossible: nothing fits,generate_schedule,capfeat|impossible,True,0
+"G5 overlapping slot ids (different id, same time)",generate_schedule,conflict|impossible,True,0
+E1 accept harmless move,evaluate_change,,True,
+E2 reject room double-booking + alternatives,evaluate_change,alts|conflict,True,
+E3 reject too-small room (capacity) + alternatives valid,evaluate_change,alts|capfeat,True,
+E4 reject instructor unavailable,evaluate_change,conflict,True,
+E5 reject: only a timeslot overlap via different id,evaluate_change,conflict,True,
+R1 room unavailable: one move,repair_schedule,minimal,True,0
+R2 faculty unavailable: only that course moves,repair_schedule,conflict|minimal,True,0
+R3 capacity drop forces a move to a room that still fits,repair_schedule,capfeat,True,0
+R4 impossible: only computer room lost,repair_schedule,capfeat|impossible,True,0
+R5 no-op disruption changes nothing,repair_schedule,minimal,True,0
+
+# hard_constraint_compliance,100%
+# task_completion,100%
+# interface_compliance,100%
+# alternative_validity,100%
+# repair_stability_avg_changes,0.60

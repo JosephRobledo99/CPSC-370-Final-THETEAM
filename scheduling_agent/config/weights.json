@@ -1,0 +1,11 @@
+{
+  "base": 0.6,
+  "course_pref": 0.2,
+  "faculty_pref": 0.1,
+  "avoid": 0.3,
+  "early": 0.08,
+  "late": 0.08,
+  "friday": 0.05,
+  "room_fit": 0.1,
+  "history": 0.05
+}
