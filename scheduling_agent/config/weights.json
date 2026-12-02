@@ -1,5 +1,5 @@
 {
-  "base": 0.6,
+  "base": 0.5,
   "course_pref": 0.2,
   "faculty_pref": 0.1,
   "avoid": 0.3,
@@ -7,5 +7,8 @@
   "late": 0.08,
   "friday": 0.05,
   "room_fit": 0.1,
-  "history": 0.05
+  "hist_course": 0.06,
+  "hist_unit": 0.05,
+  "hist_bldg": 0.03,
+  "hist_global": 0.02
 }

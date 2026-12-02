@@ -98,7 +98,7 @@ def handle_generate(req, deadline, warnings):
     p, unit = req.get("payload", {}), req.get("unit")
     raw = {k: p.get(k) for k in RES_KEYS if p.get(k) is not None}
     _save_raw(unit, raw)
-    res = core.Resources.from_raw(raw)
+    res = core.Resources.from_raw(raw, unit)
     _note_unknown(res, warnings)
 
     solver = core.Solver(res, deadline - 30)  # leave time for LLM review + validation
@@ -122,7 +122,7 @@ def _entry(res, cid, place, notes):
     ts, room = place
     rationale = res.explain(cid, ts, room) + ([notes[cid]] if cid in notes else [])
     return {"course_id": cid, "timeslot_id": ts, "room_id": room, "rationale": rationale,
-            "preference_score": round(res.score(cid, ts, room), 2)}
+            "preference_score": round(core.clip01(res.score(cid, ts, room)), 2)}
 
 
 def _unresolved(res, cids, dropped=None):
@@ -138,7 +138,7 @@ def _llm_review(res, board, deadline, warnings) -> dict:
     """LLM picks among pre-validated soft-preference improvements. Returns {course_id: note}."""
     if not llm.available() or _remaining(deadline) < 45:
         return {}
-    scored = sorted(((res.score(c, *pl), c) for c, pl in board.a.items()))
+    scored = sorted(((core.clip01(res.score(c, *pl)), c) for c, pl in board.a.items()))
     targets = [c for s, c in scored if s < 0.6][:15]
     if not targets and not res.context:
         return {}
@@ -153,12 +153,12 @@ def _llm_review(res, board, deadline, warnings) -> dict:
             free = not board.blockers(cid, ts, room)
             board.place(cid, *cur)
             if free:
-                opts.append({"i": len(opts), "timeslot_id": ts, "room_id": room, "score": round(s, 2)})
+                opts.append({"i": len(opts), "timeslot_id": ts, "room_id": room, "score": round(core.clip01(s), 2)})
             if len(opts) == 4:
                 break
         c = res.courses[cid]
         items.append({"course_id": cid, "title": c.get("title"), "instructor_id": c.get("instructor_id"),
-                      "current": {"timeslot_id": cur[0], "room_id": cur[1], "score": round(res.score(cid, *cur), 2)},
+                      "current": {"timeslot_id": cur[0], "room_id": cur[1], "score": round(core.clip01(res.score(cid, *cur)), 2)},
                       "preferred_times": c.get("preferred_times", []), "avoid_times": c.get("avoid_times", []),
                       "options": opts})
     out = llm.complete_json(_prompt("review_system.txt"),
@@ -204,7 +204,7 @@ def handle_evaluate(req, deadline, warnings):
     if not (raw.get("courses") and raw.get("timeslots") and raw.get("rooms")):
         raw = core.limited_raw(cur_list)
         warnings.append("No resource envelope available; only room/time double-booking could be checked.")
-    res = core.Resources.from_raw(raw)
+    res = core.Resources.from_raw(raw, unit)
     cur = _assign(cur_list)
 
     ch = p["proposed_change"]
@@ -253,9 +253,9 @@ def _alternatives(res, cur, cid, old, proposed, limit=3):
     found.sort()
     out = []
     for imp, _, ts, room, s in found[:limit]:
-        cur_s = round(res.score(cid, *old), 2) if old and old[0] in res.slots else None
-        why = ("No hard conflicts; " + (f"preference score {round(s, 2)} vs {cur_s} currently"
-                                        if cur_s is not None else f"preference score {round(s, 2)}")
+        cur_s = round(core.clip01(res.score(cid, *old)), 2) if old and old[0] in res.slots else None
+        why = ("No hard conflicts; " + (f"preference score {round(core.clip01(s), 2)} vs {cur_s} currently"
+                                        if cur_s is not None else f"preference score {round(core.clip01(s), 2)}")
                + (", same room." if old and room == old[1] else "."))
         out.append({"timeslot_id": ts, "room_id": room, "impact_score": imp, "reason": why})
     return out
@@ -288,7 +288,7 @@ def handle_repair(req, deadline, warnings):
     raw = _merge(unit, p)
     raw = core.apply_disruptions(raw, p.get("disruptions", []), warnings)
     _save_raw(unit, raw)
-    res = core.Resources.from_raw(raw)
+    res = core.Resources.from_raw(raw, unit)
     _note_unknown(res, warnings)
 
     cur = {c: v for c, v in _assign(p.get("current_schedule")).items() if c in res.courses}

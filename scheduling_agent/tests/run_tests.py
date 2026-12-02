@@ -82,7 +82,8 @@ def indep_violations(env, sched):
             if clash(a["timeslot_id"], b["timeslot_id"]):
                 if a["room_id"] == b["room_id"]:
                     v.append("room")
-                if cs[a["course_id"]]["instructor_id"] == cs[b["course_id"]]["instructor_id"]:
+                ia = cs[a["course_id"]]["instructor_id"]
+                if ia is not None and ia == cs[b["course_id"]]["instructor_id"]:  # TBA (None) is not one instructor
                     v.append("inst")
                 if b["course_id"] in cs[a["course_id"]]["conflicts_with"] or a["course_id"] in cs[b["course_id"]]["conflicts_with"]:
                     v.append("pair")
@@ -259,7 +260,19 @@ def r5():
 
 
 # ------------------------------------------------------------ runner
+def helper_checks():
+    import core
+    assert core.unit_code("Fowler School of Engineering") == "SENG" and core.unit_code("Fowler School of Law") == "SOL"
+    assert core.unit_code("Wilkinson College of Arts, Humanities, and Social Sciences") == "CHSS" and core.unit_code("sbe") == "SBE"
+    assert core.unit_code("Unknown Unit") is None
+    assert core.course_key("CPSC-350-01") == core.course_key("CPSC 350") == "CPSC350"
+    h = core.history()  # built from registrar CSVs; must hold aggregates only, never instructor identity
+    assert "units" in h and not any("name" in str(k).lower() or "instr" in str(k).lower() for k in h)
+    print("PASS helper checks (unit mapping, course key, history schema)")
+
+
 def main():
+    helper_checks()
     rows, passed, completed, schema, hard_total, hard_ok = [], 0, 0, 0, 0, 0
     alt_total = alt_valid = 0
     changes = []

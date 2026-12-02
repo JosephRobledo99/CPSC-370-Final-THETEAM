@@ -33,10 +33,38 @@ Course/faculty preferred times (+), `avoid_times` (−), early (<09:00), late (>
 history (+). Score is clipped to [0,1] and reported as `preference_score`.
 
 ## Historical-data decision
-**Not used by default.** `data/history.json` is an optional hook that adds a ≤0.05 score bonus when a timeslot
-matches a historically common pattern for that course stem. It is advisory, never overrides hard constraints, and
-is empty in this submission. Limitation: past schedules reflect past resources; copying them would not reason about
-the current allocation. If populated, document its source (Chapman schedule export, instructors pseudonymised).
+**Used, as a weak prior, built from Chapman's Spring 2026 and Fall 2026 registrar exports** (`tools/build_history.py`
+→ `data/history.json`). Instructor names/IDs are never written (the provost uses different pseudonymised IDs, so
+instructor-level history could not be matched anyway). Only Active, in-person, timed meetings are used.
+
+What it contributes (all advisory; hard constraints are never relaxed):
+| Signal | Weight | Why this weight (back-test: build from one term, predict the other) |
+|---|---|---|
+| Course block history | 0.06 | Weak: only ~20% top-1 / 34% top-3 hit among courses seen before (~65% of courses) |
+| Unit block profile | 0.05 | Stronger: a unit's 15 most common blocks cover ~50% of its meetings vs ~35% university-wide |
+| Building affinity | 0.03 | Course's, else half the unit's, historical building |
+| University-wide block freq | 0.02 | Tie-breaker so unseen blocks aren't picked alphabetically |
+| Unit-scaled penalties | ×0.25–1.0 | Late share ranges 1% (SOP)–56% (CES); Friday 3%–43%. Penalty = base × max(0.25, 1 − 2·unit share) |
+
+Rebuild whenever new terms are available: `python tools/build_history.py Spring2026.csv Fall2026.csv`
+(`--backtest` with exactly two files prints the hit rates above).
+
+Limitations: two terms only, and Spring→Fall mixes seasons; units are matched from the request's unit name
+(`core.UNIT_CODES`); course keys are normalised (`CPSC-350-01` → `CPSC350`) and assume the provost uses Chapman
+subject codes; building affinity assumes `room_id` starts with the registrar building code. Unmatched
+courses/rooms simply get no history bonus.
+
+## Benchmarks (real Fall 2026 sections: real rooms, capacities, enrollments, instructor conflicts; history from Spring only)
+| Unit | Sections × slots × rooms | Previous code | Current code | Hard violations |
+|---|---|---|---|---|
+| SENG | 101 × 213 × 15 | 1.73 s | 0.10 s | 0 |
+| COPA | 214 × 269 × 31 | 7.77 s | 0.57 s | 0 |
+| CHBS | 287 × 268 × 61 | 18.25 s | 1.19 s | 0 |
+Repair (3 busiest rooms removed, CHBS/COPA): 0.5 s / 0.2 s (was 9.3 s / 4.6 s), 0 violations, changes == sections that had to move.
+Real-block agreement (same time block as Chapman's actual Fall schedule): ~0% with no history → 11–16% with Spring history
+(consistent with the ~20% back-test ceiling). This measures history use, not schedule quality. Reproduce with `tools/bench.py`.
+Speed-ups: scoring split into per-slot and per-room parts (O(T+R) instead of O(T·R) score calls), no per-candidate
+clipping or sort-key lambda, cached course keys/buildings/signatures.
 
 ## Failure handling
 Any exception → `status: "failed"` with an error string (no crash). LLM unavailable/timeouts → deterministic result

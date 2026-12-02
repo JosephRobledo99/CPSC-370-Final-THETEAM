@@ -15,12 +15,13 @@ import copy
 import json
 import re
 import time
+from operator import itemgetter
 from pathlib import Path
 
 HERE = Path(__file__).parent
 
 DEFAULT_WEIGHTS = {
-    "base": 0.6,          # score of a valid placement with no signals
+    "base": 0.5,          # score of a valid placement with no signals
     "course_pref": 0.2,   # time in course.preferred_times
     "faculty_pref": 0.1,  # time in faculty preferred_times
     "avoid": 0.3,         # time in course.avoid_times (penalty)
@@ -28,8 +29,21 @@ DEFAULT_WEIGHTS = {
     "late": 0.08,         # ends after 18:00 (penalty)
     "friday": 0.05,       # meets on Friday (penalty)
     "room_fit": 0.1,      # bonus for not wasting a huge room
-    "history": 0.05,      # time matches a historically common pattern
+    "hist_course": 0.06,  # block this course used historically (weak signal: ~20% top-1 hit in backtest)
+    "hist_unit": 0.05,    # block is common for this academic unit (stronger: unit top-15 blocks cover ~50%)
+    "hist_bldg": 0.03,    # room is in a building historically used by this course/unit
+    "hist_global": 0.02,  # block is common university-wide (tie-breaker so unseen blocks aren't picked alphabetically)
 }
+# Penalties for late/Friday/early are scaled down for units where those times are normal
+# (late share ranges 1%..56% across Chapman units): scale = max(PEN_FLOOR, 1 - PEN_K * unit_share).
+PEN_K, PEN_FLOOR = 2.0, 0.25
+
+UNIT_CODES = [  # (keyword in unit name, code) - checked in order; a bare code also works
+    ("argyros", "SBE"), ("attallah", "CES"), ("performing", "COPA"), ("crean", "CHBS"), ("dodge", "CFMA"),
+    ("wilkinson", "CHSS"), ("engineering", "SENG"), ("law", "SOL"), ("schmid", "COS"),
+    ("communication", "SOC"), ("pharmacy", "SOP"),
+]
+_COURSE_RE = re.compile(r"^([A-Za-z]+)[\s_-]*(\d+[A-Za-z]?)")
 
 _PSEUDO = re.compile(r"^([MTWRFSU]+)[-_ ]?(\d{2}):?(\d{2})$")
 DAY_ORDER = "MTWRFSU"
@@ -58,6 +72,14 @@ def _overlap(a, b) -> bool:
     return bool(a["days"] & b["days"]) and a["start"] < b["end"] and b["start"] < a["end"]
 
 
+_SCORE = itemgetter(2)
+
+
+def clip01(x):
+    """Internal scores are unclipped (cheaper); clip only when reporting."""
+    return max(0.0, min(1.0, x))
+
+
 def _as_list(v):
     if v is None:
         return []
@@ -78,13 +100,57 @@ def _load_json(path, default):
         return default
 
 
+_HIST_CACHE: dict = {}
+
+
+def history() -> dict:
+    """Historical aggregates (built by tools/build_history.py). Loaded once per process.
+    Override path with CPSC370_HISTORY=<file>. Missing/invalid file => empty history (agent still works)."""
+    import os
+    path = os.environ.get("CPSC370_HISTORY") or str(HERE / "data" / "history.json")
+    if path not in _HIST_CACHE:
+        h = _load_json(path, {})
+        h.setdefault("course_patterns", {})
+        h.setdefault("course_buildings", {})
+        h.setdefault("units", {})
+        h.setdefault("global_block_freq", {})
+        h["_bldgs"] = sorted({b for d in list(h["course_buildings"].values()) + [u.get("building_freq", {}) for u in h["units"].values()]
+                              for b in d}, key=lambda b: -len(b))
+        _HIST_CACHE[path] = h
+    return _HIST_CACHE[path]
+
+
+def unit_code(unit_name):
+    n = str(unit_name or "").lower()
+    if str(unit_name or "").upper() in {c for _, c in UNIT_CODES}:
+        return str(unit_name).upper()
+    for kw, code in UNIT_CODES:
+        if kw in n:
+            return code
+    return None
+
+
+def course_key(course_id):
+    m = _COURSE_RE.match(str(course_id))
+    return (m[1] + m[2]).upper() if m else str(course_id).upper()
+
+
 # ----------------------------------------------------------------------------- resources
 class Resources:
-    def __init__(self, raw: dict):
+    def __init__(self, raw: dict, unit=None):
         self.raw = raw
+        self.unit_code = unit_code(unit)
+        H = history()
+        self.h_course = H["course_patterns"]
+        self.h_cbldg = H["course_buildings"]
+        self.h_unit = H["units"].get(self.unit_code, {})
+        self.h_blocks = self.h_unit.get("block_freq") or H["global_block_freq"]
+        self.h_ubldg = self.h_unit.get("building_freq", {})
+        self.h_global = H["global_block_freq"]
+        self.h_bldgs = H["_bldgs"]
+        self._tp, self._rp, self._bl, self._ck = {}, {}, {}, {}
         self.context = raw.get("context") or {}
         self.w = {**DEFAULT_WEIGHTS, **_load_json(HERE / "config" / "weights.json", {})}
-        self.history = _load_json(HERE / "data" / "history.json", {}).get("course_patterns", {})
         self.unknown_constraints: list = []
 
         self.courses = {c["course_id"]: c for c in raw.get("courses", [])}
@@ -96,6 +162,12 @@ class Resources:
             }
         self.rooms = {r["room_id"]: r for r in raw.get("rooms", [])}
         self.ov = {a: {b for b in self.slots if _overlap(self.slots[a], self.slots[b])} for a in self.slots}
+        self.sig = {ts: "".join(d for d in DAY_ORDER if d in sl["days"]) + f"|{_hhmm(sl['start'])}-{_hhmm(sl['end'])}"
+                    for ts, sl in self.slots.items()}
+        sc = self.h_unit
+        pen = lambda share: max(PEN_FLOOR, 1.0 - PEN_K * share)  # noqa: E731
+        self.pen_early, self.pen_late, self.pen_fri = (pen(sc.get("early_share", 0)), pen(sc.get("late_share", 0)),
+                                                       pen(sc.get("friday_share", 0)))
 
         self.fac_unavail: dict = {}
         self.fac_pref: dict = {}
@@ -199,7 +271,8 @@ class Resources:
         return None
 
     def cands(self, cid):
-        """All individually-valid (timeslot, room, score), best first."""
+        """All individually-valid (timeslot, room, score), best first. Time and room score parts are
+        computed once per slot/room (not per pair), so building a domain costs O(T + R) scoring + O(T*R) adds."""
         if cid in self._cands:
             return self._cands[cid]
         c = self.courses[cid]
@@ -208,25 +281,40 @@ class Resources:
                  if r not in self.blocked_rooms and (rv.get("capacity") or 0) >= self.enrollment(cid)
                  and need <= set(_as_list(rv.get("features")))]
         banned = self.blocked_slots | self.fac_unavail.get(c.get("instructor_id"), set()) | self.course_forbidden.get(cid, set())
-        out = []
-        for ts in self.slots:
-            if ts in banned:
-                continue
-            for r in rooms:
-                if any((r, o) in self.blocked_room_slots for o in self.ov[ts]):
-                    continue
-                out.append((ts, r, self.score(cid, ts, r)))
-        out.sort(key=lambda x: (-x[2], x[0], x[1]))
+        tps = {ts: self._tpart(cid, ts) for ts in self.slots if ts not in banned}
+        rps = {r: self._rpart(cid, r) for r in rooms}
+        bro, rp_items, out = self.blocked_room_slots, list(rps.items()), []
+        for ts, tp in tps.items():
+            if bro:
+                ovs = self.ov[ts]
+                out.extend([(ts, r, tp + rp) for r, rp in rp_items if not any((r, o) in bro for o in ovs)])
+            else:
+                out.extend([(ts, r, tp + rp) for r, rp in rp_items])
+        out.sort(key=_SCORE, reverse=True)  # stable: ties keep the coordinator's slot/room order
         self._cands[cid] = out
         return out
 
     # -- soft preferences
-    def _sig(self, ts):
-        sl = self.slots[ts]
-        days = "".join(d for d in DAY_ORDER if d in sl["days"])
-        return f"{days}|{_hhmm(sl['start'])}"
+    def _ckey(self, cid):
+        if cid not in self._ck:
+            self._ck[cid] = course_key(cid)
+        return self._ck[cid]
 
-    def score(self, cid, ts, room):
+    def _bldg_of(self, room):
+        if room not in self._bl:
+            up, found = str(room).upper(), None
+            for b in self.h_bldgs:  # longest first, so 'RK-95' wins over 'RK'
+                if up.startswith(b.upper()) and (len(up) == len(b) or not up[len(b)].isalpha()):
+                    found = b
+                    break
+            self._bl[room] = found or re.split(r"[\s_-]", up)[0]
+        return self._bl[room]
+
+    def _tpart(self, cid, ts):
+        """Everything about a placement that depends on the time only."""
+        k = (cid, ts)
+        if k in self._tp:
+            return self._tp[k]
         w, c, sl = self.w, self.courses[cid], self.slots[ts]
         s = w["base"]
         if ts in _as_list(c.get("preferred_times")):
@@ -236,18 +324,33 @@ class Resources:
         if ts in _as_list(c.get("avoid_times")):
             s -= w["avoid"]
         if sl["start"] < 9 * 60:
-            s -= w["early"]
+            s -= w["early"] * self.pen_early
         if sl["end"] > 18 * 60:
-            s -= w["late"]
+            s -= w["late"] * self.pen_late
         if "F" in sl["days"]:
-            s -= w["friday"]
+            s -= w["friday"] * self.pen_fri
+        sig = self.sig[ts]
+        s += w["hist_course"] * self.h_course.get(self._ckey(cid), {}).get(sig, 0.0)
+        s += w["hist_unit"] * self.h_blocks.get(sig, 0.0)
+        s += w["hist_global"] * self.h_global.get(sig, 0.0)
+        self._tp[k] = s
+        return s
+
+    def _rpart(self, cid, room):
+        """Everything about a placement that depends on the room only."""
+        k = (cid, room)
+        if k in self._rp:
+            return self._rp[k]
         cap = self.rooms[room].get("capacity") or 1
-        s += w["room_fit"] * min(1.0, self.enrollment(cid) / cap)
-        stem = re.sub(r"-\d+$", "", cid)
-        hist = self.history.get(stem) or self.history.get(cid) or []
-        if ts in hist or self._sig(ts) in hist:
-            s += w["history"]
-        return max(0.0, min(1.0, s))
+        b = self._bldg_of(room)
+        bf = self.h_cbldg.get(self._ckey(cid), {}).get(b, 0.0) or 0.5 * self.h_ubldg.get(b, 0.0)
+        s = self.w["room_fit"] * min(1.0, self.enrollment(cid) / cap) + self.w["hist_bldg"] * bf
+        self._rp[k] = s
+        return s
+
+    def score(self, cid, ts, room):
+        """Unclipped preference score (use clip01 for reporting)."""
+        return self._tpart(cid, ts) + self._rpart(cid, room)
 
     # -- explanations
     def explain(self, cid, ts, room):
@@ -281,8 +384,8 @@ class Resources:
                 "instructor or course-pair conflicts of other courses.")
 
     @classmethod
-    def from_raw(cls, raw):
-        return cls(raw)
+    def from_raw(cls, raw, unit=None):
+        return cls(raw, unit)
 
 
 # ----------------------------------------------------------------------------- checker
